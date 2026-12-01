@@ -54,3 +54,32 @@ def generate(seed: int = 7, matches: int = 8) -> list[Event]:
                                       "defense", "ability_cast", ability, None,
                                       zone, rng.uniform(0, 90), "cast_origin"))
     return events
+
+def generate_null(seed: int = 100, matches: int = 8) -> list[Event]:
+    """Noise-only dataset: the same background process, NO seeded tendencies.
+
+    Used by the false-positive tests — a sound engine must not manufacture
+    strong tendencies (or strong anti-strat cards) from this data.
+    """
+    rng = random.Random(seed)
+    events: list[Event] = []
+    for m in range(matches):
+        match_id = f"null-{m+1:02d}"
+        opponent = OPPONENTS[m % len(OPPONENTS)]
+        for r in range(1, 13):
+            for agent, ability in (("Sova", "recon_bolt"), ("Omen", "dark_cover"),
+                                   ("Cypher", "trapwire"), ("Killjoy", "alarmbot"),
+                                   ("Chamber", "operator")):
+                if rng.random() < 0.25:
+                    zone = rng.choice(["A Site", "B Main", "A Link", "B Link", "Mid",
+                                       "A Main", "B Site"])
+                    if ability == "operator":
+                        events.append(_ev(rng, match_id, r, "11.10", opponent, "noise",
+                                          agent, "defense", "weapon_possession", None,
+                                          "operator", zone, rng.uniform(0, 90),
+                                          "cast_origin"))
+                    else:
+                        events.append(_ev(rng, match_id, r, "11.10", opponent, "noise",
+                                          agent, "defense", "ability_cast", ability,
+                                          None, zone, rng.uniform(0, 90), "cast_origin"))
+    return events
