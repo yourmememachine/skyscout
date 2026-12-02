@@ -44,13 +44,14 @@ class EvidenceAndRules(unittest.TestCase):
         self.assertIsNotNone(card)
         self.assertEqual(card.rule_id, "R3")
 
-    def test_r4_fires_for_persistent_absence(self):
-        absent = detect(self.events, team="Sentinels", map_name="Ascent",
-                        agent="Cypher", side="defense", zone="B Link",
-                        t_max=20, ability="trapwire")
-        card = evaluate(absent)
-        self.assertIsNotNone(card)
-        self.assertEqual(card.rule_id, "R4")
+    def test_exactly_one_r4_from_evaluate_all(self):
+        from skyscout.scan import scan
+        from skyscout.antistrat import evaluate_all, ENTRY_ZONES
+        cards = evaluate_all(scan(self.events, team="Sentinels", map_name="Ascent"))
+        r4 = [c for _t, c in cards if c.rule_id == "R4"]
+        self.assertEqual(len(r4), 1)
+        t4 = [t for t, c in cards if c.rule_id == "R4"][0]
+        self.assertIn(t4.zone, ENTRY_ZONES)
 
     def test_no_card_for_middling_pattern(self):
         from skyscout.tendencies import Tendency
@@ -58,7 +59,8 @@ class EvidenceAndRules(unittest.TestCase):
                        ability="trapwire", weapon=None, side="defense",
                        zone="A Main", t_max=20, qualifying_rounds=29,
                        total_rounds=96, frequency=0.30, ci_low=0.21,
-                       ci_high=0.40, matches=8, opponents=6, round_keys=())
+                       ci_high=0.40, matches=8, matches_with_pattern=8,
+                       opponents=6, spatial_kinds=("placement",), round_keys=())
         self.assertIsNone(evaluate(mid))
 
 if __name__ == "__main__":

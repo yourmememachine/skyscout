@@ -4,26 +4,61 @@
 Serves the scouting UI and a small JSON API over the canonical event model.
 Default dataset is the labelled synthetic demo laboratory; pass --data
 events.json to run on imported data in the same canonical shape.
+
+Robustness contract: no request ever drops the connection. Bad parameters
+get a 400 JSON body, unknown paths 404, unexpected failures 500 — the client
+always receives a parseable answer. The dataset label travels in EVERY
+payload, so no surface can present numbers without their provenance.
 """
 import argparse, json
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urlparse, parse_qs
 
 from skyscout.events import Event
 from skyscout.synth import generate
 from skyscout.scan import scan
 from skyscout.evidence import per_match_breakdown, round_timeline, concentration_warning
-from skyscout.antistrat import evaluate
+from skyscout.antistrat import evaluate_all
 from skyscout.zones import MAPS
 
-STATE = {"events": [], "label": "", "team": "Sentinels", "map": "Ascent"}
+STATE = {"events": [], "label": "", "team": "Sentinels", "map": "Ascent",
+         "tendencies": [], "cards": {}}
+
+
+def tid(t) -> str:
+    """Stable tendency id: list position is not an address."""
+    return f"{t.agent}|{t.ability or t.weapon}|{t.zone}|{t.side}"
+
+
+def refresh():
+    ts = scan(STATE["events"], team=STATE["team"], map_name=STATE["map"])
+    STATE["tendencies"] = ts
+    STATE["cards"] = {tid(t): asdict(card) for t, card in evaluate_all(ts)}
+
 
 def tendency_json(t):
     d = asdict(t)
+    d["id"] = tid(t)
     d["round_keys"] = [list(k) for k in t.round_keys]
-    card = evaluate(t)
-    d["counter"] = asdict(card) if card else None
+    d["counter"] = STATE["cards"].get(tid(t))
+    d["label"] = STATE["label"]
     return d
+
+
+class BadRequest(Exception):
+    pass
+
+
+def int_arg(q, name):
+    raw = q.get(name, [None])[0]
+    if raw is None:
+        raise BadRequest(f"missing parameter {name}")
+    try:
+        return int(raw)
+    except ValueError:
+        raise BadRequest(f"{name} must be an integer")
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -38,7 +73,14 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        from urllib.parse import urlparse, parse_qs
+        try:
+            self._route()
+        except BadRequest as e:
+            self._json({"error": str(e), "label": STATE["label"]}, 400)
+        except Exception as e:  # never drop the socket
+            self._json({"error": f"internal: {e}", "label": STATE["label"]}, 500)
+
+    def _route(self):
         u = urlparse(self.path)
         q = parse_qs(u.query)
         ev = STATE["events"]
@@ -56,21 +98,23 @@ class Handler(BaseHTTPRequestHandler):
                         "rounds": len(rounds), "team": STATE["team"],
                         "map": STATE["map"], "zones": MAPS[STATE["map"]]})
         elif u.path == "/api/tendencies":
-            ts = scan(ev, team=STATE["team"], map_name=STATE["map"])
-            self._json([tendency_json(t) for t in ts])
+            self._json([tendency_json(t) for t in STATE["tendencies"]])
         elif u.path == "/api/breakdown":
-            idx = int(q.get("i", ["0"])[0])
-            ts = scan(ev, team=STATE["team"], map_name=STATE["map"])
-            t = ts[idx]
+            want = q.get("id", [None])[0]
+            t = next((x for x in STATE["tendencies"] if tid(x) == want), None)
+            if t is None:
+                raise BadRequest(f"unknown tendency id {want!r}")
             rows = per_match_breakdown(ev, t)
-            self._json({"rows": rows, "warning": concentration_warning(rows)})
+            self._json({"rows": rows, "warning": concentration_warning(rows),
+                        "label": STATE["label"]})
         elif u.path == "/api/round":
             m = q.get("match", [""])[0]
-            r = int(q.get("round", ["0"])[0])
+            r = int_arg(q, "round")
             tl = round_timeline(ev, m, r)
-            self._json([asdict(e) for e in tl])
+            self._json({"events": [asdict(e) for e in tl], "label": STATE["label"]})
         else:
-            self._json({"error": "not found"}, 404)
+            self._json({"error": "not found", "label": STATE["label"]}, 404)
+
 
 HTML = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
@@ -106,8 +150,8 @@ async function load(){
   const el=document.getElementById('tendencies');
   el.innerHTML=T.map((t,i)=>`<div class="card"><h3>${t.agent} — ${t.ability||t.weapon} · ${t.zone}</h3>
     <div class="freq">${t.qualifying_rounds}/${t.total_rounds} rounds (${Math.round(t.frequency*100)}%)</div>
-    <div class="small">95% CI ${Math.round(t.ci_low*100)}–${Math.round(t.ci_high*100)}% · ${t.matches} matches · ${t.opponents} opponents · first ${t.t_max}s · ${t.side}</div>
-    ${t.counter?`<div class="counter"><b>Anti-strat — ${t.counter.title}:</b> ${t.counter.recommendation}<div class="small">${t.counter.invalidation}</div></div>`:''}
+    <div class="small">95% CI ${Math.round(t.ci_low*100)}–${Math.round(t.ci_high*100)}% · pattern in ${t.matches_with_pattern} of ${t.matches} matches · ${t.opponents} opponents · first ${t.t_max}s · ${t.side} · evidence: ${t.spatial_kinds.join(', ')}</div>
+    ${t.counter?`<div class="counter"><b>Anti-strat — ${t.counter.title}:</b> ${t.counter.recommendation}<div class="small">${t.counter.evidence}</div><div class="small">${t.counter.invalidation}</div></div>`:''}
     <p><button onclick="showBreakdown(${i})">Show the rounds behind this</button></p></div>`).join('');
   drawMap(0);
 }
@@ -128,7 +172,7 @@ function drawMap(i){
 async function showBreakdown(i){
   drawMap(i);
   const t=T[i];
-  const b=await (await fetch('/api/breakdown?i='+i)).json();
+  const b=await (await fetch('/api/breakdown?id='+encodeURIComponent(t.id))).json();
   document.getElementById('breakdown').innerHTML =
     `<b>${t.agent} ${t.ability||t.weapon} — ${t.zone}</b>`+
     (b.warning?`<p class="small">⚠ ${b.warning}</p>`:'')+
@@ -137,12 +181,14 @@ async function showBreakdown(i){
     t.round_keys.map(([m,r])=>`<li><button onclick="showRound('${m}',${r})">${m} · round ${r}</button></li>`).join('')+'</ul>';
 }
 async function showRound(m,r){
-  const tl=await (await fetch(`/api/round?match=${m}&round=${r}`)).json();
+  const res=await (await fetch(`/api/round?match=${m}&round=${r}`)).json();
+  const tl=res.events||[];
   document.getElementById('round').innerHTML=`<b>${m} · round ${r}</b><ul>`+
     tl.map(e=>`<li>${e.t.toFixed(0)}s — ${e.player} (${e.agent}) ${e.kind==='ability_cast'?'cast '+e.ability:'held '+(e.weapon||'')} · ${e.zone} · <span class="small">${e.spatial_kind}</span></li>`).join('')+'</ul>';
 }
 load();
 </script></body></html>"""
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -156,7 +202,9 @@ def main():
     else:
         STATE["events"] = generate(seed=7, matches=8)
         STATE["label"] = "DEMONSTRATION DATA — synthetic, seeded tendencies, not real match evidence"
+    refresh()
     HTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
+
 
 if __name__ == "__main__":
     main()

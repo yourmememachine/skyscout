@@ -13,9 +13,11 @@ OPPONENTS = ["Fnatic", "Paper Rex", "LOUD", "NRG", "G2 Esports", "Team Heretics"
 
 def _ev(rng, match_id, round_no, patch, opponent, player, agent, side, kind,
         ability, weapon, zone, t, spatial_kind, map_name="Ascent"):
-    zx = {"A Main": (0.26, 0.40), "B Site": (0.54, 0.70), "Mid": (0.40, 0.52),
-          "A Site": (0.52, 0.68), "B Main": (0.24, 0.38)}.get(zone, (0.3, 0.7))
-    x = rng.uniform(*zx); y = rng.uniform(0.1, 0.9)
+    # Coordinates are sampled inside the labelled zone's own rectangle, so a
+    # coordinate plot can never contradict the zone on the tendency card.
+    from .zones import MAPS
+    x0, y0, x1, y1 = MAPS[map_name][zone]
+    x = rng.uniform(x0 + 0.01, x1 - 0.01); y = rng.uniform(y0 + 0.01, y1 - 0.01)
     return Event(match_id=match_id, round_no=round_no, map_name=map_name, patch=patch,
                  team=TEAM, opponent=opponent, player=player, agent=agent, side=side,
                  kind=kind, ability=ability, weapon=weapon, x=x, y=y,

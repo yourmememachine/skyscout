@@ -10,15 +10,15 @@ class NullSimulation(unittest.TestCase):
     """No seeded tendency in -> no strong tendency out, across many seeds."""
 
     def test_no_strong_cards_from_noise(self):
+        from skyscout.antistrat import evaluate_all
         for seed in range(100, 130):
             events = generate_null(seed=seed, matches=8)
-            for t in scan(events, team="Sentinels", map_name="Ascent"):
-                card = evaluate(t)
-                if card is not None:
-                    self.assertEqual(card.rule_id, "R4",
-                                     f"seed {seed}: {card.rule_id} fired on noise "
-                                     f"({t.agent} {t.ability or t.weapon} {t.zone} "
-                                     f"{t.qualifying_rounds}/{t.total_rounds})")
+            cards = evaluate_all(scan(events, team="Sentinels", map_name="Ascent"))
+            self.assertLessEqual(len(cards), 1,
+                                 f"seed {seed}: {len(cards)} cards from noise")
+            for _t, card in cards:
+                self.assertEqual(card.rule_id, "R4",
+                                 f"seed {seed}: {card.rule_id} fired on noise")
 
     def test_no_high_frequencies_from_noise(self):
         for seed in range(200, 215):
