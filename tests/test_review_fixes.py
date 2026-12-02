@@ -5,6 +5,7 @@ from skyscout.zones import MAPS, zone_at
 from skyscout.scan import scan
 from skyscout.tendencies import detect
 from skyscout.antistrat import evaluate, evaluate_all, check_invalidation
+from skyscout.events import Event as _Event
 
 def ev(match, rnd, agent="Cypher", ability="trapwire", weapon=None,
        kind="ability_cast", zone="A Main", t=10, sk="placement", side="defense"):
@@ -78,19 +79,33 @@ class BreadthGate(unittest.TestCase):
 class InvalidationChecks(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.trap = detect(generate(), team="Sentinels", map_name="Ascent",
+        events = generate()
+        cls.trap = detect(events, team="Sentinels", map_name="Ascent",
                           agent="Cypher", side="defense", zone="A Main",
                           t_max=20, ability="trapwire")
+        from skyscout.antistrat import evaluate
+        cls.card = evaluate(cls.trap)
+        assert cls.card is not None
 
     def test_holds_on_similar_data(self):
-        self.assertEqual(check_invalidation(self.trap, generate(seed=8)), "holds")
+        self.assertEqual(check_invalidation(self.card, self.trap, generate(seed=8)),
+                         "holds")
 
     def test_invalidated_when_pattern_vanishes(self):
-        out = check_invalidation(self.trap, generate_null(seed=5))
+        out = check_invalidation(self.card, self.trap, generate_null(seed=5))
         self.assertTrue(out.startswith("invalidated"), out)
 
     def test_insufficient_on_empty(self):
-        self.assertEqual(check_invalidation(self.trap, []), "insufficient data")
+        self.assertEqual(check_invalidation(self.card, self.trap, []),
+                         "insufficient data")
+
+    def test_invalidated_when_player_changes(self):
+        events = generate(seed=8)
+        moved = [Event(**{**e.__dict__, "player": "someone-else"})
+                 if e.ability == "trapwire" and e.zone == "A Main" else e
+                 for e in events]
+        out = check_invalidation(self.card, self.trap, moved)
+        self.assertTrue(out.startswith("invalidated: pattern moved"), out)
 
 class WilsonEdges(unittest.TestCase):
     def test_edges(self):
@@ -151,3 +166,62 @@ class AppRobustness(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class RoundTwoFixes(unittest.TestCase):
+    def test_t95_rounds_down_not_to_z(self):
+        from skyscout.tendencies import _t95
+        self.assertEqual(_t95(11), 2.23)   # df 11 -> tabulated df 10
+        self.assertEqual(_t95(13), 2.18)   # df 13 -> tabulated df 12
+        self.assertEqual(_t95(4), 2.78)
+
+    def test_opponents_counted_only_where_pattern_shows(self):
+        events = []
+        opps = {"p-1": "Fnatic", "p-2": "LOUD", "p-3": "NRG", "p-4": "G2 Esports"}
+        for m, opp in opps.items():
+            for r in range(1, 13):
+                e = ev(m, r, agent="Sova", ability="recon_bolt", zone="Mid",
+                       sk="cast_origin")
+                events.append(Event(**{**e.__dict__, "opponent": opp}))
+                if m in ("p-1", "p-2"):  # pattern in only 2 of 4 matches
+                    t = ev(m, r)
+                    events.append(Event(**{**t.__dict__, "opponent": opp}))
+        t = detect(events, team="Sentinels", map_name="Ascent", agent="Cypher",
+                   side="defense", zone="A Main", t_max=20, ability="trapwire")
+        self.assertEqual(t.matches, 4)
+        self.assertEqual(t.matches_with_pattern, 2)
+        self.assertEqual(t.opponents, 2)
+
+    def test_dominant_kind_card_with_minority_noted(self):
+        events = []
+        for m in range(1, 5):
+            for r in range(1, 16):
+                events.append(ev(f"d-{m}", r, sk="placement"))
+        events.append(ev("d-1", 1, sk="cast_origin"))  # one stray kind
+        t = detect(events, team="Sentinels", map_name="Ascent", agent="Cypher",
+                   side="defense", zone="A Main", t_max=20, ability="trapwire")
+        card = evaluate(t)
+        self.assertIsNotNone(card)
+        self.assertIn("cast_origin ×1", card.evidence)
+
+    def test_scan_matches_detect(self):
+        events = generate()
+        scanned = {(t.agent, t.ability, t.weapon, t.zone): t
+                   for t in scan(events, team="Sentinels", map_name="Ascent")}
+        for key in [("Cypher", "trapwire", None, "A Main"),
+                    ("Killjoy", "alarmbot", None, "B Site"),
+                    ("Chamber", None, "operator", "Mid")]:
+            agent, ability, weapon, zone = key
+            d = detect(events, team="Sentinels", map_name="Ascent", agent=agent,
+                       side="defense", zone=zone, t_max=25,
+                       ability=ability, weapon=weapon)
+            s = scanned[key]
+            self.assertEqual((s.qualifying_rounds, s.total_rounds, s.frequency),
+                             (d.qualifying_rounds, d.total_rounds, d.frequency))
+
+    def test_scan_scales(self):
+        import time
+        events = generate(seed=3, matches=200)  # ~7,400 events, 2,400 rounds
+        start = time.time()
+        out = scan(events, team="Sentinels", map_name="Ascent")
+        self.assertLess(time.time() - start, 2.0)
+        self.assertTrue(out)

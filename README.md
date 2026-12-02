@@ -91,7 +91,8 @@ Detection thresholds and the seeded demo patterns are disclosed so any result
 can be reproduced exactly. A "strong" card requires frequency ≥ 50%, a
 cluster-widened CI low ≥ 35%, the pattern present (≥ 25% of rounds) in at
 least 3 matches and in at least 60% of matches in scope. Absence cards are
-limited to a single least-covered entry zone per scan, and only for abilities
-the team demonstrably uses elsewhere. Every card's invalidation condition is
+limited to one per scan, for the entry zone with the least COMBINED placeable
+coverage (the union of rounds covered by any reliably used placeable), and
+only when that combined coverage is itself low. Every card's invalidation condition is
 machine-checkable (`check_invalidation`): recomputed on newer data, a card is
 invalidated when its frequency falls under 30%.

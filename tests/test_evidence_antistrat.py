@@ -44,14 +44,18 @@ class EvidenceAndRules(unittest.TestCase):
         self.assertIsNotNone(card)
         self.assertEqual(card.rule_id, "R3")
 
-    def test_exactly_one_r4_from_evaluate_all(self):
+    def test_at_most_one_r4_from_evaluate_all(self):
         from skyscout.scan import scan
-        from skyscout.antistrat import evaluate_all, ENTRY_ZONES
-        cards = evaluate_all(scan(self.events, team="Sentinels", map_name="Ascent"))
-        r4 = [c for _t, c in cards if c.rule_id == "R4"]
-        self.assertEqual(len(r4), 1)
-        t4 = [t for t, c in cards if c.rule_id == "R4"][0]
-        self.assertIn(t4.zone, ENTRY_ZONES)
+        from skyscout.antistrat import evaluate_all, ENTRY_ZONES, combined_entry_coverage
+        ts = scan(self.events, team="Sentinels", map_name="Ascent")
+        cards = evaluate_all(ts)
+        r4 = [(t, c) for t, c in cards if c.rule_id == "R4"]
+        self.assertLessEqual(len(r4), 1)
+        if r4:
+            t4 = r4[0][0]
+            self.assertIn(t4.zone, ENTRY_ZONES)
+            _b, cover, total = combined_entry_coverage(ts)
+            self.assertLessEqual(len(cover[t4.zone]) / total, 0.15)
 
     def test_no_card_for_middling_pattern(self):
         from skyscout.tendencies import Tendency
@@ -60,7 +64,9 @@ class EvidenceAndRules(unittest.TestCase):
                        zone="A Main", t_max=20, qualifying_rounds=29,
                        total_rounds=96, frequency=0.30, ci_low=0.21,
                        ci_high=0.40, matches=8, matches_with_pattern=8,
-                       opponents=6, spatial_kinds=("placement",), round_keys=())
+                       opponents=6, players=("cinder",),
+                       spatial_kinds=("placement",),
+                       kind_counts=(("placement", 29),), round_keys=())
         self.assertIsNone(evaluate(mid))
 
 if __name__ == "__main__":
