@@ -19,17 +19,23 @@ Implementation notes:
 from .events import Event
 from .tendencies import Tendency, _assemble
 from .zones import MAPS
-from .antistrat import PLACEABLE, ENTRY_ZONES
+from .antistrat import PLACEABLE, _entry_zones
 
 
 def scan(events: list[Event], *, team: str, map_name: str, side: str = "defense",
-         t_max: float = 25, min_rounds: int = 20) -> list[Tendency]:
+         t_max: float = 25, min_rounds: int = 20,
+         manifest=None) -> list[Tendency]:
     scoped = [e for e in events
               if e.team == team and e.map_name == map_name and e.side == side]
-    scope_rounds = {(e.match_id, e.round_no) for e in scoped}
+    if manifest is not None:
+        from .events import manifest_scope
+        scope_rounds, match_opponents = manifest_scope(
+            manifest, team=team, map_name=map_name, side=side)
+    else:
+        scope_rounds = {(e.match_id, e.round_no) for e in scoped}
+        match_opponents = {e.match_id: e.opponent for e in scoped}
     if len(scope_rounds) < min_rounds:
         return []
-    match_opponents = {e.match_id: e.opponent for e in scoped}
     hits: dict[tuple, list[Event]] = {}
     pairs = set()
     for e in scoped:
@@ -53,7 +59,7 @@ def scan(events: list[Event], *, team: str, map_name: str, side: str = "defense"
                           match_opponents=match_opponents)
             if t.qualifying_rounds > 0:
                 found.append(t)
-            elif (ability in PLACEABLE and zone in ENTRY_ZONES
+            elif (ability in PLACEABLE and zone in _entry_zones(map_name)
                     and t.total_rounds >= min_rounds):
                 found.append(t)  # true absence, kept for the anti-strat layer
     found.sort(key=lambda t: (-t.frequency, -t.qualifying_rounds))

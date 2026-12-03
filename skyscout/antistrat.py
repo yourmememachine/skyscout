@@ -23,10 +23,25 @@ Honesty gates, all enforced here rather than in prose:
 from dataclasses import dataclass
 from .tendencies import Tendency
 
-PLACEABLE = {"trapwire", "alarmbot", "razorvine", "trademark", "shear"}
-CHOKE_ZONES = {"A Main", "B Main"}
+PLACEABLE = {"trapwire", "alarmbot", "razorvine", "trademark", "shear",
+             "turret"}
 SITE_ZONES = {"A Site", "B Site"}
+# Zone roles are per map: a choke on Ascent is not a choke on Bind. The
+# defaults below are Ascent's, kept under their original names.
+CHOKE_ZONES = {"A Main", "B Main"}
 ENTRY_ZONES = ("A Main", "B Main")
+CHOKE_ZONES_BY_MAP = {"Ascent": {"A Main", "B Main"},
+                      "Bind": {"A Short", "B Long"}}
+ENTRY_ZONES_BY_MAP = {"Ascent": ("A Main", "B Main"),
+                      "Bind": ("A Lobby", "A Short", "B Long", "B Window")}
+
+
+def _choke_zones(map_name: str) -> set:
+    return CHOKE_ZONES_BY_MAP.get(map_name, CHOKE_ZONES)
+
+
+def _entry_zones(map_name: str) -> tuple:
+    return ENTRY_ZONES_BY_MAP.get(map_name, ENTRY_ZONES)
 
 # TODO(importer): "shear" is the working id for Vyse's wall. Confirm every
 # ability id against the live GRID schema when the importer is built; the
@@ -95,7 +110,7 @@ def evaluate(t: Tendency) -> CounterCard | None:
         return None  # mixed evidence kinds: no clean claim, no card
     verb, caveat = where
     rule = InvalidationRule("below", 0.30, 2)
-    if t.ability in PLACEABLE and t.zone in CHOKE_ZONES and t.t_max <= 25:
+    if t.ability in PLACEABLE and t.zone in _choke_zones(t.map_name) and t.t_max <= 25:
         return CounterCard(
             "R1", "Coordinated clear before the choke",
             f"Expect {t.ability} {verb} {t.zone} early. Send a coordinated "
@@ -133,12 +148,13 @@ def combined_entry_coverage(tendencies: list[Tendency]):
     used placeable ability appears there — the measure both the R4 card and
     its invalidation check are stated in.
     """
+    entry_zones = _entry_zones(tendencies[0].map_name) if tendencies else ENTRY_ZONES
     reliable = {t.ability for t in tendencies
                 if t.ability in PLACEABLE and t.frequency >= 0.50}
     base = [t for t in tendencies if t.side == "defense"
-            and t.ability in reliable and t.zone in ENTRY_ZONES
+            and t.ability in reliable and t.zone in entry_zones
             and t.total_rounds >= 40 and t.matches >= 3]
-    cover = {z: set() for z in ENTRY_ZONES}
+    cover = {z: set() for z in entry_zones}
     for t in base:
         cover[t.zone] |= set(t.round_keys)
     total = max((t.total_rounds for t in base), default=0)
@@ -161,7 +177,8 @@ def evaluate_all(tendencies: list[Tendency]) -> list[tuple[Tendency, CounterCard
             out.append((t, card))
     base, cover, total = combined_entry_coverage(tendencies)
     if base:
-        zone = min(ENTRY_ZONES, key=lambda z: (len(cover[z]), z))
+        entry_zones = _entry_zones(base[0].map_name)
+        zone = min(entry_zones, key=lambda z: (len(cover[z]), z))
         if total > 0 and len(cover[zone]) / total <= 0.15:
             cell = min((t for t in base if t.zone == zone),
                        key=lambda c: c.frequency)

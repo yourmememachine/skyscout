@@ -118,25 +118,31 @@ def _assemble(*, team: str, map_name: str, agent: str, side: str, zone: str,
 def detect(events: list[Event], *, team: str, map_name: str, agent: str,
            side: str, zone: str, t_max: float,
            ability: str | None = None, weapon: str | None = None,
-           player: str | None = None) -> Tendency:
+           player: str | None = None, manifest=None) -> Tendency:
     # Scope: every round the team played on this map+side. Rounds must NOT be
     # scoped by the agent's own events — that makes the denominator count only
     # rounds where the pattern already fired, a tautology (an Operator holder
-    # would score 100% by construction). Whether the agent was fielded in a
-    # round with no recorded event is a data-coverage caveat, stated in the
-    # methodology, not silently baked into the denominator.
-    scope_rounds = {(e.match_id, e.round_no) for e in events
-                    if e.team == team and e.map_name == map_name
-                    and e.side == side}
+    # would score 100% by construction). When a round manifest is supplied it
+    # is the scope: rounds that produced no event still count. Without one,
+    # the scope falls back to the rounds visible in the events, and callers
+    # label that provenance rather than hiding it.
+    if manifest is not None:
+        from .events import manifest_scope
+        scope_rounds, match_opponents = manifest_scope(
+            manifest, team=team, map_name=map_name, side=side)
+    else:
+        scope_rounds = {(e.match_id, e.round_no) for e in events
+                        if e.team == team and e.map_name == map_name
+                        and e.side == side}
+        match_opponents = {e.match_id: e.opponent for e in events
+                           if e.team == team
+                           and (e.match_id, e.round_no) in scope_rounds}
     hits = [e for e in events
             if e.team == team and e.map_name == map_name and e.agent == agent
             and e.side == side and e.zone == zone and e.t <= t_max
             and (ability is None or e.ability == ability)
             and (weapon is None or e.weapon == weapon)
             and (player is None or e.player == player)]
-    match_opponents = {e.match_id: e.opponent for e in events
-                       if e.team == team
-                       and (e.match_id, e.round_no) in scope_rounds}
     return _assemble(team=team, map_name=map_name, agent=agent, side=side,
                      zone=zone, t_max=t_max, ability=ability, weapon=weapon,
                      scope_rounds=scope_rounds, hits=hits,

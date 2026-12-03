@@ -7,14 +7,22 @@ coach (or judge) can inspect the claim instead of trusting it.
 from .events import Event
 from .tendencies import Tendency
 
-def per_match_breakdown(events: list[Event], t: Tendency) -> list[dict]:
+def per_match_breakdown(events: list[Event], t: Tendency,
+                        manifest=None) -> list[dict]:
     """Qualifying vs total rounds for the tendency's scope, per match."""
     scope: dict[str, set] = {}
-    for e in events:
-        # Same scope as tendencies.detect: every round the team played on
-        # this map+side — never scoped by the agent's own events.
-        if (e.team == t.team and e.map_name == t.map_name and e.side == t.side):
-            scope.setdefault(e.match_id, set()).add(e.round_no)
+    if manifest is not None:
+        # Same scope as tendencies.detect with a manifest: every round the
+        # team played, including rounds that produced no event at all.
+        for r in manifest:
+            if (r.team == t.team and r.map_name == t.map_name
+                    and r.side == t.side):
+                scope.setdefault(r.match_id, set()).add(r.round_no)
+    else:
+        for e in events:
+            if (e.team == t.team and e.map_name == t.map_name
+                    and e.side == t.side):
+                scope.setdefault(e.match_id, set()).add(e.round_no)
     qual = set(t.round_keys)
     rows = []
     for match_id in sorted(scope):

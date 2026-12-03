@@ -39,6 +39,33 @@ class Event:
         if not (0.0 <= self.x <= 1.0 and 0.0 <= self.y <= 1.0):
             raise ValueError("coordinates must be normalized 0..1")
 
+@dataclass(frozen=True)
+class RoundRecord:
+    """One round a team played, whether or not it produced any event.
+
+    A round manifest is the denominator source of truth: frequencies are
+    qualifying rounds over rounds PLAYED, and a round with no recorded event
+    still counts. Importers supply a manifest alongside the events; without
+    one, the analysis falls back to the rounds visible in the events and
+    says so.
+    """
+    match_id: str
+    round_no: int
+    team: str
+    map_name: str
+    side: str
+    opponent: str
+
+
+def manifest_scope(manifest, *, team: str, map_name: str, side: str):
+    """(scope_rounds, match_opponents) from a round manifest."""
+    scope = {(r.match_id, r.round_no) for r in manifest
+             if r.team == team and r.map_name == map_name and r.side == side}
+    opponents = {r.match_id: r.opponent for r in manifest
+                 if r.team == team and r.map_name == map_name and r.side == side}
+    return scope, opponents
+
+
 def wilson_interval(successes: int, total: int, z: float = 1.96) -> tuple[float, float]:
     """Wilson score interval for a binomial proportion."""
     if total == 0:

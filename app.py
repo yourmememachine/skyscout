@@ -15,15 +15,15 @@ from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs
 
-from skyscout.events import Event
-from skyscout.synth import generate
+from skyscout.events import Event, RoundRecord
+from skyscout.synth import generate, manifest as synth_manifest
 from skyscout.scan import scan
 from skyscout.evidence import per_match_breakdown, round_timeline, concentration_warning
 from skyscout.antistrat import evaluate_all
 from skyscout.zones import MAPS
 
 STATE = {"events": [], "label": "", "team": "Sentinels", "map": "Ascent",
-         "tendencies": [], "cards": {}}
+         "tendencies": [], "cards": {}, "manifest": None, "scans": {}}
 
 
 def tid(t) -> str:
@@ -32,9 +32,24 @@ def tid(t) -> str:
 
 
 def refresh():
-    ts = scan(STATE["events"], team=STATE["team"], map_name=STATE["map"])
-    STATE["tendencies"] = ts
-    STATE["cards"] = {tid(t): asdict(card) for t, card in evaluate_all(ts)}
+    man = STATE["manifest"]
+    STATE["scans"] = {side: scan(STATE["events"], team=STATE["team"],
+                                 map_name=STATE["map"], side=side,
+                                 manifest=man)
+                      for side in ("defense", "attack")}
+    STATE["tendencies"] = STATE["scans"]["defense"]
+    cards = {}
+    for ts in STATE["scans"].values():
+        for t, card in evaluate_all(ts):
+            cards[tid(t)] = asdict(card)
+    STATE["cards"] = cards
+
+
+def all_tendencies():
+    out = []
+    for side in ("defense", "attack"):
+        out += STATE["scans"].get(side, [])
+    return out
 
 
 def tendency_json(t):
@@ -92,19 +107,44 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif u.path == "/api/overview":
-            rounds = {(e.match_id, e.round_no) for e in ev}
+            if STATE["manifest"] is not None:
+                rounds = {(r.match_id, r.round_no) for r in STATE["manifest"]}
+                denom = "round manifest"
+            else:
+                rounds = {(e.match_id, e.round_no) for e in ev}
+                denom = "recorded events (no manifest supplied)"
             self._json({"label": STATE["label"], "events": len(ev),
                         "matches": len({e.match_id for e in ev}),
                         "rounds": len(rounds), "team": STATE["team"],
-                        "map": STATE["map"], "zones": MAPS[STATE["map"]]})
+                        "map": STATE["map"], "zones": MAPS[STATE["map"]],
+                        "maps": sorted(MAPS), "denominator": denom})
         elif u.path == "/api/tendencies":
-            self._json([tendency_json(t) for t in STATE["tendencies"]])
+            side = q.get("side", ["defense"])[0]
+            if side not in ("defense", "attack"):
+                raise BadRequest(f"bad side {side!r}")
+            agent = q.get("agent", [None])[0]
+            player = q.get("player", [None])[0]
+            raw_mf = q.get("min_frequency", [None])[0]
+            min_freq = None
+            if raw_mf is not None:
+                try:
+                    min_freq = float(raw_mf)
+                except ValueError:
+                    raise BadRequest("min_frequency must be a number")
+            ts = STATE["scans"].get(side, [])
+            if agent:
+                ts = [t for t in ts if t.agent == agent]
+            if player:
+                ts = [t for t in ts if player in t.players]
+            if min_freq is not None:
+                ts = [t for t in ts if t.frequency >= min_freq]
+            self._json([tendency_json(t) for t in ts])
         elif u.path == "/api/breakdown":
             want = q.get("id", [None])[0]
-            t = next((x for x in STATE["tendencies"] if tid(x) == want), None)
+            t = next((x for x in all_tendencies() if tid(x) == want), None)
             if t is None:
                 raise BadRequest(f"unknown tendency id {want!r}")
-            rows = per_match_breakdown(ev, t)
+            rows = per_match_breakdown(ev, t, manifest=STATE["manifest"])
             self._json({"rows": rows, "warning": concentration_warning(rows),
                         "label": STATE["label"]})
         elif u.path == "/api/round":
@@ -134,9 +174,13 @@ li{margin:.25rem 0}
 <h1>SkyScout — Tactical Scouting Intelligence</h1>
 <div class="sub" id="overview">Loading…</div>
 <div class="grid">
-<div><h2>Map — Ascent (schematic zones)</h2><svg id="map" viewBox="0 0 100 100" width="100%"></svg>
+<div><h2>Map — <span id="mapname">Ascent</span> (schematic zones)</h2><svg id="map" viewBox="0 0 100 100" width="100%"></svg>
 <p class="small">Zone shading reflects the selected tendency's early-round density. Schematic rendering — original artwork, normalized coordinates.</p></div>
-<div><h2>Tendencies</h2><div id="tendencies"></div></div>
+<div><h2>Tendencies</h2>
+<p class="small">Side <select id="fside" onchange="loadTendencies()"><option value="defense">defense</option><option value="attack">attack</option></select>
+Agent <select id="fagent" onchange="loadTendencies()"><option value="">all</option></select>
+Min frequency <select id="fmf" onchange="loadTendencies()"><option value="">any</option><option value="0.3">≥30%</option><option value="0.5">≥50%</option><option value="0.7">≥70%</option></select></p>
+<div id="tendencies"></div></div>
 </div>
 <div class="grid"><div><h2>Evidence — per-match distribution</h2><div id="breakdown" class="card">Select a tendency.</div></div>
 <div><h2>Round timeline</h2><div id="round" class="card">Select a round from a tendency's evidence.</div></div></div>
@@ -145,9 +189,25 @@ let T=[];
 async function load(){
   const ov=await (await fetch('/api/overview')).json();
   document.getElementById('overview').innerHTML =
-    `<span class="badge">${ov.label}</span> ${ov.events} events · ${ov.matches} matches · ${ov.rounds} rounds · Team: ${ov.team} · Map: ${ov.map}`;
-  T=await (await fetch('/api/tendencies')).json();
+    `<span class="badge">${ov.label}</span> ${ov.events} events · ${ov.matches} matches · ${ov.rounds} rounds · Team: ${ov.team} · Map: ${ov.map} · denominators: ${ov.denominator}`;
+  document.getElementById('mapname').textContent=ov.map;
+  const both=[...(await (await fetch('/api/tendencies?side=defense')).json()),
+              ...(await (await fetch('/api/tendencies?side=attack')).json())];
+  const agents=[...new Set(both.map(t=>t.agent))].sort();
+  document.getElementById('fagent').innerHTML='<option value="">all</option>'+
+    agents.map(a=>`<option value="${a}">${a}</option>`).join('');
+  await loadTendencies();
+}
+async function loadTendencies(){
+  const side=document.getElementById('fside').value;
+  const agent=document.getElementById('fagent').value;
+  const mf=document.getElementById('fmf').value;
+  let url='/api/tendencies?side='+side;
+  if(agent) url+='&agent='+encodeURIComponent(agent);
+  if(mf) url+='&min_frequency='+mf;
+  T=await (await fetch(url)).json();
   const el=document.getElementById('tendencies');
+  if(!T.length){ el.innerHTML='<div class="card">No tendencies match these filters in this dataset.</div>'; return; }
   el.innerHTML=T.map((t,i)=>`<div class="card"><h3>${t.agent} — ${t.ability||t.weapon} · ${t.zone}</h3>
     <div class="freq">${t.qualifying_rounds}/${t.total_rounds} rounds (${Math.round(t.frequency*100)}%)</div>
     <div class="small">95% CI ${Math.round(t.ci_low*100)}–${Math.round(t.ci_high*100)}% · pattern in ${t.matches_with_pattern} of ${t.matches} matches · ${t.opponents} opponents · first ${t.t_max}s · ${t.side} · evidence: ${t.spatial_kinds.join(', ')}</div>
@@ -194,14 +254,23 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--data", help="canonical events JSON (default: synthetic demo)")
+    ap.add_argument("--manifest", help="round manifest JSON (list of round records)")
+    ap.add_argument("--map", default="Ascent", help="map for the synthetic demo")
     args = ap.parse_args()
     if args.data:
         raw = json.load(open(args.data))
         STATE["events"] = [Event(**r) for r in raw]
         STATE["label"] = "IMPORTED DATA"
+        if STATE["events"]:
+            STATE["map"] = STATE["events"][0].map_name
     else:
-        STATE["events"] = generate(seed=7, matches=8)
+        STATE["map"] = args.map
+        STATE["events"] = generate(seed=7, matches=8, map_name=args.map)
+        STATE["manifest"] = synth_manifest(matches=8, map_name=args.map)
         STATE["label"] = "DEMONSTRATION DATA — synthetic, seeded tendencies, not real match evidence"
+    if args.manifest:
+        STATE["manifest"] = [RoundRecord(**r)
+                              for r in json.load(open(args.manifest))]
     refresh()
     HTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
 
