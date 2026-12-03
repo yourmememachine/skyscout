@@ -6,7 +6,8 @@ check_invalidation() applies that rule to newer events, so invalidation is
 evaluated, not just narrated.
 
 Honesty gates, all enforced here rather than in prose:
-- Cards are defense-side only; the wording assumes a defense setup.
+- Card wording follows the side: R1–R4 and R6 speak to facing a defense,
+  R5 to facing an attack default.
 - Wording follows the dominant spatial evidence kind: a placement is "placed
   in", a cast origin is "cast from" with an explicit note that the landing
   spot was not observed, an inference is labelled inferred. A card needs one
@@ -107,10 +108,15 @@ def _where(t: Tendency) -> tuple[str, str] | None:
 
 def _evidence(t: Tendency) -> str:
     kinds = ", ".join(f"{k} ×{c}" for k, c in t.kind_counts) or "none"
+    opps = f"{t.opponents} opponents"
+    if t.scope_opponents:
+        # "4 opponents" alone hides whether the other opponents in scope
+        # were never faced or simply never showed the pattern.
+        opps += f" of {t.scope_opponents} in scope"
     return (f"{t.qualifying_rounds}/{t.total_rounds} {t.side} rounds "
             f"({t.frequency:.0%}, 95% CI {t.ci_low:.0%}-{t.ci_high:.0%}); pattern "
             f"present in {t.matches_with_pattern} of {t.matches} matches vs "
-            f"{t.opponents} opponents; zone {t.zone}, first {t.t_max:.0f}s; "
+            f"{opps}; zone {t.zone}, first {t.t_max:.0f}s; "
             f"evidence: {kinds}.")
 
 
@@ -161,6 +167,16 @@ def evaluate(t: Tendency) -> CounterCard | None:
             _evidence(t),
             "Invalidated if the anchor appears in under 30% of rounds across the "
             "next 2 matches, or moves to a different player.", rule)
+    if t.ability in PLACEABLE and t.t_max <= 25:
+        return CounterCard(
+            "R6", "Factor the off-site anchor",
+            f"Expect {t.ability} {verb} {t.zone} in most defense rounds — it "
+            f"is part of their default, not a tell for either site. Plan "
+            f"mid-round timings and utility around it instead of reading it "
+            f"as a site commitment.{caveat}",
+            _evidence(t),
+            "Invalidated if the pattern appears in under 30% of defense rounds "
+            "across the next 2 matches, or moves to a different player.", rule)
     if t.weapon == "operator" and t.t_max <= 25:
         return CounterCard(
             "R3", "Anti-Operator opening",
@@ -283,9 +299,13 @@ def check_invalidation(card: CounterCard, t: Tendency, new_events,
         if fresh.frequency < r.threshold:
             return (f"invalidated: frequency fell to {fresh.frequency:.0%} over "
                     f"{fresh.total_rounds} newer rounds")
-        new_players = set(fresh.players) - set(t.players)
-        if t.players and new_players:
-            return f"invalidated: pattern moved to a new player ({', '.join(sorted(new_players))})"
+        # "Moved to a different player" means the original players are
+        # GONE — a substitute appearing alongside them is a shared duty,
+        # not a move, and must not kill the card.
+        if t.players and fresh.players and not (set(t.players) & set(fresh.players)):
+            return (f"invalidated: pattern moved from "
+                    f"{', '.join(sorted(t.players))} to "
+                    f"{', '.join(sorted(fresh.players))}")
         return "holds"
     # "above": direct coverage of the zone by the keys the card carries.
     covered, total, n_matches = zone_coverage(

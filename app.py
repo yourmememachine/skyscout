@@ -16,16 +16,17 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs
 
 from skyscout.events import Event, RoundRecord, reconcile
-from skyscout.synth import generate, generate_attack, manifest as synth_manifest
+from skyscout.synth import (generate, generate_attack, generate_null,
+                            manifest as synth_manifest)
 from skyscout.scan import scan
 from skyscout.tendencies import qualifying_events
 from skyscout.evidence import per_match_breakdown, round_timeline, concentration_warning
-from skyscout.antistrat import evaluate_all
+from skyscout.antistrat import evaluate_all, check_invalidation
 from skyscout.zones import MAPS
 
 STATE = {"events": [], "label": "", "team": "Sentinels", "map": "Ascent",
-         "tendencies": [], "cards": {}, "manifest": None, "scans": {},
-         "reconciliation": None}
+         "tendencies": [], "cards": {}, "card_objs": {}, "manifest": None,
+         "scans": {}, "reconciliation": None, "demo_maps": None}
 
 
 def tid(t) -> str:
@@ -41,10 +42,13 @@ def refresh():
                       for side in ("defense", "attack")}
     STATE["tendencies"] = STATE["scans"]["defense"]
     cards = {}
+    card_objs = {}
     for ts in STATE["scans"].values():
         for t, card in evaluate_all(ts):
             cards[tid(t)] = asdict(card)
+            card_objs[tid(t)] = (t, card)
     STATE["cards"] = cards
+    STATE["card_objs"] = card_objs
     if man is not None:
         STATE["reconciliation"] = {
             side: reconcile(STATE["events"], man, team=STATE["team"],
@@ -170,6 +174,40 @@ class Handler(BaseHTTPRequestHandler):
                     "match_id": e.match_id, "round_no": e.round_no}
                    for e in qualifying_events(ev, t)]
             self._json({"points": pts, "zone": t.zone, "label": STATE["label"]})
+        elif u.path == "/api/invalidation":
+            # The card's own rule, applied to the currently loaded dataset:
+            # load newer data (--data) and this reports whether each card
+            # still holds against it.
+            want = q.get("id", [None])[0]
+            pair = STATE["card_objs"].get(want)
+            t = next((x for x in all_tendencies() if tid(x) == want), None)
+            if t is None:
+                self._json({"error": f"unknown tendency id {want!r}",
+                            "label": STATE["label"]}, 404)
+                return
+            if pair is None:
+                self._json({"id": want, "status": "no counter card",
+                            "label": STATE["label"]})
+                return
+            status = check_invalidation(pair[1], pair[0], ev,
+                                        manifest=STATE["manifest"])
+            self._json({"id": want, "rule_id": pair[1].rule_id,
+                        "status": status, "label": STATE["label"]})
+        elif u.path == "/api/map":
+            # Demo laboratory only: both maps' bundles are prebuilt, so a
+            # judge can switch without restarting the server. Imported
+            # data (--data) fixes the map to whatever the file carries.
+            name = q.get("name", [None])[0]
+            bundles = STATE["demo_maps"]
+            if bundles is None:
+                raise BadRequest("map switching is only available in the "
+                                 "demo laboratory")
+            if name not in bundles:
+                raise BadRequest(f"unknown map {name!r}")
+            STATE["events"], STATE["manifest"] = bundles[name]
+            STATE["map"] = name
+            refresh()
+            self._json({"map": name, "label": STATE["label"]})
         elif u.path == "/api/round":
             m = q.get("match", [""])[0]
             r = int_arg(q, "round")
@@ -197,8 +235,8 @@ li{margin:.25rem 0}
 <h1>SkyScout — Tactical Scouting Intelligence</h1>
 <div class="sub" id="overview">Loading…</div>
 <div class="grid">
-<div><h2>Map — <span id="mapname">Ascent</span> (schematic zones)</h2><svg id="map" viewBox="0 0 100 100" width="100%"></svg>
-<p class="small">Zone shading reflects the selected tendency's early-round density. Schematic rendering — original artwork, normalized coordinates.</p>
+<div><h2>Map — <span id="mapname">Ascent</span> (schematic zones) <select id="fmap" onchange="switchMap()"></select></h2><svg id="map" viewBox="0 0 100 100" width="100%"></svg>
+<p class="small">Zone shading shows the selected tendency's qualifying-round share in each zone. Original schematic rectangles, not game artwork — normalized coordinates.</p>
 <p class="small" id="legend">Evidence points for the selected tendency: ● placement · ■ cast origin · ○ inferred landing.</p></div>
 <div><h2>Tendencies</h2>
 <p class="small">Side <select id="fside" onchange="loadTendencies()"><option value="defense">defense</option><option value="attack">attack</option></select>
@@ -210,7 +248,7 @@ Min frequency <select id="fmf" onchange="loadTendencies()"><option value="">any<
 <div class="grid"><div><h2>Evidence — per-match distribution</h2><div id="breakdown" class="card">Select a tendency.</div></div>
 <div><h2>Round timeline</h2><div id="round" class="card">Select a round from a tendency's evidence.</div></div></div>
 <script>
-let T=[]; let OV=null;
+let T=[]; let OV=null; let ALL=[];
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function load(){
   OV=await (await fetch('/api/overview')).json();
@@ -222,6 +260,10 @@ async function load(){
   document.getElementById('mapname').textContent=OV.map;
   const both=[...(await (await fetch('/api/tendencies?side=defense')).json()),
               ...(await (await fetch('/api/tendencies?side=attack')).json())];
+  ALL=both;
+  const fm=document.getElementById('fmap');
+  fm.innerHTML=OV.maps.map(m=>`<option value="${esc(m)}" ${m===OV.map?'selected':''}>${esc(m)}</option>`).join('');
+  fm.disabled = !OV.label.includes('seeded tendencies');
   const agents=[...new Set(both.map(t=>t.agent))].sort();
   document.getElementById('fagent').innerHTML='<option value="">all</option>'+
     agents.map(a=>`<option value="${esc(a)}">${esc(a)}</option>`).join('');
@@ -249,15 +291,28 @@ async function loadTendencies(){
     <p><button onclick="showBreakdown(${i})">Show the rounds behind this</button></p></div>`).join('');
   drawMap(0);
 }
+async function switchMap(){
+  const name=document.getElementById('fmap').value;
+  const r=await (await fetch('/api/map?name='+encodeURIComponent(name))).json();
+  if(r.error){ return; }
+  await load();
+}
 async function drawMap(i){
   const t=T[i]; if(!t||!OV) return;
   const svg=document.getElementById('map');
+  const share={};
+  for(const x of ALL){
+    if(x.agent===t.agent && x.ability===t.ability && x.weapon===t.weapon && x.side===t.side)
+      share[x.zone]=x;
+  }
   let s='';
   for(const [name,[x0,y0,x1,y1]] of Object.entries(OV.zones)){
-    const hot = name===t.zone;
-    s+=`<rect class="zone" x="${x0*100}" y="${(1-y1)*100}" width="${(x1-x0)*100}" height="${(y1-y0)*100}" style="${hot?'fill:#5a3a00':''}"/>`+
+    const cell=share[name];
+    const a=cell&&cell.total_rounds?cell.qualifying_rounds/cell.total_rounds:0;
+    const fill=a>0?`fill:rgba(255,170,60,${(0.10+0.55*a).toFixed(2)})`:(name===t.zone?'fill:#5a3a00':'');
+    s+=`<rect class="zone" x="${x0*100}" y="${(1-y1)*100}" width="${(x1-x0)*100}" height="${(y1-y0)*100}" style="${fill}"/>`+
        `<text class="zlabel" x="${x0*100+1}" y="${(1-y1)*100+9}">${esc(name)}</text>`+
-       (hot?`<text class="zcount" x="${x0*100+1}" y="${(1-y1)*100+22}">${t.qualifying_rounds}/${t.total_rounds}</text>`:'');
+       (cell&&cell.qualifying_rounds>0?`<text class="zcount" x="${x0*100+1}" y="${(1-y1)*100+22}">${cell.qualifying_rounds}/${cell.total_rounds}</text>`:'');
   }
   const d=await (await fetch('/api/points?id='+encodeURIComponent(t.id))).json();
   for(const p of (d.points||[])){
@@ -294,11 +349,15 @@ load();
 
 
 def load_events(path):
-    """Load canonical events; a bad record exits naming its index."""
+    """Load canonical events; a bad payload or record exits naming it."""
     with open(path) as f:
         raw = json.load(f)
+    if not isinstance(raw, list):
+        raise SystemExit("events file must contain a JSON list of records")
     out = []
     for i, r in enumerate(raw):
+        if not isinstance(r, dict):
+            raise SystemExit(f"event #{i} invalid: expected a JSON object")
         try:
             out.append(Event(**r))
         except Exception as e:
@@ -309,8 +368,12 @@ def load_events(path):
 def load_manifest(path):
     with open(path) as f:
         raw = json.load(f)
+    if not isinstance(raw, list):
+        raise SystemExit("manifest file must contain a JSON list of records")
     out = []
     for i, r in enumerate(raw):
+        if not isinstance(r, dict):
+            raise SystemExit(f"round record #{i} invalid: expected a JSON object")
         try:
             out.append(RoundRecord(**r))
         except Exception as e:
@@ -324,20 +387,34 @@ def main():
     ap.add_argument("--data", help="canonical events JSON (default: synthetic demo)")
     ap.add_argument("--manifest", help="round manifest JSON (list of round records)")
     ap.add_argument("--map", default="Ascent", help="map for the synthetic demo")
+    ap.add_argument("--scenario", choices=("default", "null"), default="default",
+                    help="demo laboratory mode: 'default' seeds tendencies; "
+                         "'null' is noise only — the engine must find nothing")
     args = ap.parse_args()
     if args.data:
         STATE["events"] = load_events(args.data)
         STATE["label"] = "IMPORTED DATA"
         if STATE["events"]:
             STATE["map"] = STATE["events"][0].map_name
+    elif args.scenario == "null":
+        STATE["map"] = "Ascent"  # the noise generator is Ascent-only
+        STATE["events"] = generate_null(seed=7, matches=8)
+        STATE["manifest"] = (synth_manifest(matches=8, map_name="Ascent")
+                             + synth_manifest(matches=8, map_name="Ascent",
+                                              side="attack"))
+        STATE["label"] = ("DEMONSTRATION DATA — noise laboratory, no seeded "
+                          "tendencies, not real match evidence")
     else:
         STATE["map"] = args.map
-        STATE["events"] = (generate(seed=7, matches=8, map_name=args.map)
-                           + generate_attack(seed=7, matches=8,
-                                             map_name=args.map))
-        STATE["manifest"] = (synth_manifest(matches=8, map_name=args.map)
-                             + synth_manifest(matches=8, map_name=args.map,
-                                              side="attack"))
+        bundles = {}
+        for m in MAPS:
+            bundles[m] = (
+                generate(seed=7, matches=8, map_name=m)
+                + generate_attack(seed=7, matches=8, map_name=m),
+                synth_manifest(matches=8, map_name=m)
+                + synth_manifest(matches=8, map_name=m, side="attack"))
+        STATE["demo_maps"] = bundles
+        STATE["events"], STATE["manifest"] = bundles[args.map]
         STATE["label"] = "DEMONSTRATION DATA — synthetic, seeded tendencies, not real match evidence"
     if args.manifest:
         STATE["manifest"] = load_manifest(args.manifest)

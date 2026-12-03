@@ -55,6 +55,7 @@ class Tendency:
     spatial_kinds: tuple        # sorted evidence kinds among qualifying events
     kind_counts: tuple          # ((kind, event count), ...) by count, descending
     round_keys: tuple           # ((match_id, round_no), ...) behind the claim
+    scope_opponents: int = 0    # distinct opponents across ALL matches in scope
 
 
 def cluster_interval(per_match: list[tuple[int, int]]) -> tuple[float, float] | None:
@@ -97,6 +98,7 @@ def _assemble(*, team: str, map_name: str, agent: str, side: str, zone: str,
     present = {m for m, (a, b) in per_match.items()
                if b > 0 and a / b >= BREADTH_MIN_SHARE}
     opps = {match_opponents[m] for m in present if m in match_opponents}
+    all_opps = {match_opponents[m] for m in per_match if m in match_opponents}
     kind_counter: dict[str, int] = {}
     players: set = set()
     for e in hits:
@@ -112,7 +114,8 @@ def _assemble(*, team: str, map_name: str, agent: str, side: str, zone: str,
                     opponents=len(opps), players=tuple(sorted(players)),
                     spatial_kinds=tuple(sorted(kind_counter)),
                     kind_counts=kind_counts,
-                    round_keys=tuple(sorted(qualifying)))
+                    round_keys=tuple(sorted(qualifying)),
+                    scope_opponents=len(all_opps))
 
 
 def detect(events: list[Event], *, team: str, map_name: str, agent: str,

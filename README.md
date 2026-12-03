@@ -36,6 +36,16 @@ counter.
   differently, never merged.
 - **Manifest reconciliation.** Events that fall outside the round manifest
   are counted and surfaced in the overview, never silently dropped.
+- **Live invalidation checks.** Every card's status against the currently
+  loaded dataset is one request away (`/api/invalidation?id=…`): load newer
+  data and the endpoint reports whether each card still holds, using the
+  rule the card itself carries. A pattern counts as "moved" only when the
+  original players are gone entirely — a shared duty is not a move.
+- **Noise laboratory.** `python3 app.py --scenario null` serves a
+  noise-only dataset with no seeded tendencies, so the engine's restraint
+  can be checked live: it must surface no strong tendencies and no cards.
+- **Map switching.** In the demo laboratory both maps are prebuilt; the
+  dashboard switches between Ascent and Bind without a server restart.
 
 ## Evidence rules
 
@@ -53,7 +63,11 @@ counter.
   clustering (the union of a Wilson interval and a match-clustered interval —
   rounds inside one match are not independent), the number of matches, how
   many of those matches the pattern actually shows in, and the number of
-  distinct opponents.
+  distinct opponents — reported both for the matches where the pattern
+  shows and for every opponent in scope, so the two are never confused.
+  Match lengths may vary (overtime rounds): the clustered interval is a
+  ratio estimator whose residuals weight each match by its own rounds, so
+  a long match counts proportionally rather than equally.
 - Anti-strat cards are gated on breadth and on evidence kind: a pattern
   carried by one hot match earns no card, mixed evidence kinds earn no card,
   and the wording follows the kind — "placed in" for a placement, "cast from"
@@ -90,7 +104,7 @@ counter.
 python3 app.py --port 8765                  # demo laboratory (Ascent)
 python3 app.py --port 8765 --map Bind       # demo laboratory (Bind)
 python3 app.py --data events.json --manifest rounds.json  # imported data
-python3 -m unittest discover -s tests       # 60 tests
+python3 -m unittest discover -s tests       # 73 tests
 ```
 
 ## Tooling
