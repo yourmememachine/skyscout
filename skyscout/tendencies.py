@@ -147,3 +147,20 @@ def detect(events: list[Event], *, team: str, map_name: str, agent: str,
                      zone=zone, t_max=t_max, ability=ability, weapon=weapon,
                      scope_rounds=scope_rounds, hits=hits,
                      match_opponents=match_opponents)
+
+
+def qualifying_events(events: list[Event], t: Tendency) -> list[Event]:
+    """The actual events behind a tendency — the map layer's raw material.
+
+    Same predicate as detect()/scan(): the tendency's agent, ability or
+    weapon, zone, side and time window, restricted to its qualifying rounds.
+    """
+    keys = set(t.round_keys)
+    out = [e for e in events
+           if (e.match_id, e.round_no) in keys
+           and e.team == t.team and e.map_name == t.map_name
+           and e.agent == t.agent and e.side == t.side and e.zone == t.zone
+           and e.t <= t.t_max
+           and (t.ability is None or e.ability == t.ability)
+           and (t.weapon is None or e.weapon == t.weapon)]
+    return sorted(out, key=lambda e: (e.match_id, e.round_no, e.t))

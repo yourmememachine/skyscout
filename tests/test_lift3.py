@@ -5,7 +5,7 @@ when they produced no event. The Bind tests pin the second map's geometry
 and seeded tendencies. The server tests pin the filter surface the
 dashboard uses.
 """
-import json, subprocess, sys, time, unittest, urllib.request, urllib.error
+import json, subprocess, sys, unittest, urllib.request, urllib.error
 from skyscout.synth import generate, manifest
 from skyscout.tendencies import detect
 from skyscout.scan import scan
@@ -79,20 +79,13 @@ class ManifestDenominator(unittest.TestCase):
 
 
 class ServerFilters(unittest.TestCase):
-    PORT = 8971
-
     @classmethod
     def setUpClass(cls):
         cls.proc = subprocess.Popen(
-            [sys.executable, "app.py", "--port", str(cls.PORT)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(50):
-            try:
-                cls._get("/api/overview")
-                return
-            except Exception:
-                time.sleep(0.1)
-        raise RuntimeError("server did not start")
+            [sys.executable, "app.py", "--port", "0"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        cls.port = int(cls.proc.stdout.readline().split()[1])
+        cls._get("/api/overview")
 
     @classmethod
     def tearDownClass(cls):
@@ -101,13 +94,13 @@ class ServerFilters(unittest.TestCase):
     @classmethod
     def _get(cls, path):
         with urllib.request.urlopen(
-                f"http://127.0.0.1:{cls.PORT}{path}", timeout=5) as r:
+                f"http://127.0.0.1:{cls.port}{path}", timeout=5) as r:
             return json.loads(r.read())
 
     def test_overview_reports_manifest_denominator(self):
         ov = self._get("/api/overview")
         self.assertEqual(ov["denominator"], "round manifest")
-        self.assertEqual(ov["rounds"], 96)
+        self.assertEqual(ov["rounds"], 192)  # 96 defense + 96 attack
         self.assertIn("Bind", ov["maps"])
 
     def test_agent_filter(self):
@@ -120,8 +113,12 @@ class ServerFilters(unittest.TestCase):
         self.assertTrue(rows)
         self.assertTrue(all(t["frequency"] >= 0.8 for t in rows))
 
-    def test_attack_side_empty_not_error(self):
-        self.assertEqual(self._get("/api/tendencies?side=attack"), [])
+    def test_attack_side_has_the_seeded_default(self):
+        rows = self._get("/api/tendencies?side=attack")
+        self.assertTrue(rows)
+        recon = [t for t in rows if t["ability"] == "recon_bolt"]
+        self.assertTrue(recon)
+        self.assertGreaterEqual(recon[0]["frequency"], 0.5)
 
     def test_bad_min_frequency_is_400(self):
         with self.assertRaises(urllib.error.HTTPError) as ctx:

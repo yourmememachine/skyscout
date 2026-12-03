@@ -43,7 +43,11 @@ class SpatialHonesty(unittest.TestCase):
                    side="defense", zone="Mid", t_max=20, weapon="operator")
         card = evaluate(t)
         self.assertIsNotNone(card)
-        self.assertIn("cast origin only", card.recommendation)
+        # A weapon is held, not cast (round-3 fix): the card says "held in"
+        # and the caveat is about the holder's position, not a landing.
+        self.assertIn("held in", card.recommendation)
+        self.assertIn("holder's recorded position", card.recommendation)
+        self.assertNotIn("landed was not observed", card.recommendation)
 
     def test_mixed_kinds_no_card(self):
         events = []
@@ -143,7 +147,7 @@ class AppRobustness(unittest.TestCase):
 
     def test_bad_params_get_json_errors(self):
         code, body = self.get("/api/breakdown?id=nope")
-        self.assertEqual(code, 400)
+        self.assertEqual(code, 404)  # unknown id: 404, not 400 (round-3 fix)
         self.assertIn("error", body)
         code, body = self.get("/api/round?match=m&round=abc")
         self.assertEqual(code, 400)

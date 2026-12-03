@@ -15,15 +15,17 @@ from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs
 
-from skyscout.events import Event, RoundRecord
-from skyscout.synth import generate, manifest as synth_manifest
+from skyscout.events import Event, RoundRecord, reconcile
+from skyscout.synth import generate, generate_attack, manifest as synth_manifest
 from skyscout.scan import scan
+from skyscout.tendencies import qualifying_events
 from skyscout.evidence import per_match_breakdown, round_timeline, concentration_warning
 from skyscout.antistrat import evaluate_all
 from skyscout.zones import MAPS
 
 STATE = {"events": [], "label": "", "team": "Sentinels", "map": "Ascent",
-         "tendencies": [], "cards": {}, "manifest": None, "scans": {}}
+         "tendencies": [], "cards": {}, "manifest": None, "scans": {},
+         "reconciliation": None}
 
 
 def tid(t) -> str:
@@ -43,6 +45,13 @@ def refresh():
         for t, card in evaluate_all(ts):
             cards[tid(t)] = asdict(card)
     STATE["cards"] = cards
+    if man is not None:
+        STATE["reconciliation"] = {
+            side: reconcile(STATE["events"], man, team=STATE["team"],
+                            map_name=STATE["map"], side=side)
+            for side in ("defense", "attack")}
+    else:
+        STATE["reconciliation"] = None
 
 
 def all_tendencies():
@@ -108,16 +117,17 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif u.path == "/api/overview":
             if STATE["manifest"] is not None:
-                rounds = {(r.match_id, r.round_no) for r in STATE["manifest"]}
+                rounds = {(r.match_id, r.round_no, r.side) for r in STATE["manifest"]}
                 denom = "round manifest"
             else:
-                rounds = {(e.match_id, e.round_no) for e in ev}
+                rounds = {(e.match_id, e.round_no, e.side) for e in ev}
                 denom = "recorded events (no manifest supplied)"
             self._json({"label": STATE["label"], "events": len(ev),
                         "matches": len({e.match_id for e in ev}),
                         "rounds": len(rounds), "team": STATE["team"],
                         "map": STATE["map"], "zones": MAPS[STATE["map"]],
-                        "maps": sorted(MAPS), "denominator": denom})
+                        "maps": sorted(MAPS), "denominator": denom,
+                        "reconciliation": STATE["reconciliation"]})
         elif u.path == "/api/tendencies":
             side = q.get("side", ["defense"])[0]
             if side not in ("defense", "attack"):
@@ -143,10 +153,23 @@ class Handler(BaseHTTPRequestHandler):
             want = q.get("id", [None])[0]
             t = next((x for x in all_tendencies() if tid(x) == want), None)
             if t is None:
-                raise BadRequest(f"unknown tendency id {want!r}")
+                self._json({"error": f"unknown tendency id {want!r}",
+                            "label": STATE["label"]}, 404)
+                return
             rows = per_match_breakdown(ev, t, manifest=STATE["manifest"])
             self._json({"rows": rows, "warning": concentration_warning(rows),
                         "label": STATE["label"]})
+        elif u.path == "/api/points":
+            want = q.get("id", [None])[0]
+            t = next((x for x in all_tendencies() if tid(x) == want), None)
+            if t is None:
+                self._json({"error": f"unknown tendency id {want!r}",
+                            "label": STATE["label"]}, 404)
+                return
+            pts = [{"x": e.x, "y": e.y, "kind": e.spatial_kind,
+                    "match_id": e.match_id, "round_no": e.round_no}
+                   for e in qualifying_events(ev, t)]
+            self._json({"points": pts, "zone": t.zone, "label": STATE["label"]})
         elif u.path == "/api/round":
             m = q.get("match", [""])[0]
             r = int_arg(q, "round")
@@ -175,79 +198,124 @@ li{margin:.25rem 0}
 <div class="sub" id="overview">Loading…</div>
 <div class="grid">
 <div><h2>Map — <span id="mapname">Ascent</span> (schematic zones)</h2><svg id="map" viewBox="0 0 100 100" width="100%"></svg>
-<p class="small">Zone shading reflects the selected tendency's early-round density. Schematic rendering — original artwork, normalized coordinates.</p></div>
+<p class="small">Zone shading reflects the selected tendency's early-round density. Schematic rendering — original artwork, normalized coordinates.</p>
+<p class="small" id="legend">Evidence points for the selected tendency: ● placement · ■ cast origin · ○ inferred landing.</p></div>
 <div><h2>Tendencies</h2>
 <p class="small">Side <select id="fside" onchange="loadTendencies()"><option value="defense">defense</option><option value="attack">attack</option></select>
 Agent <select id="fagent" onchange="loadTendencies()"><option value="">all</option></select>
+Player <select id="fplayer" onchange="loadTendencies()"><option value="">all</option></select>
 Min frequency <select id="fmf" onchange="loadTendencies()"><option value="">any</option><option value="0.3">≥30%</option><option value="0.5">≥50%</option><option value="0.7">≥70%</option></select></p>
 <div id="tendencies"></div></div>
 </div>
 <div class="grid"><div><h2>Evidence — per-match distribution</h2><div id="breakdown" class="card">Select a tendency.</div></div>
 <div><h2>Round timeline</h2><div id="round" class="card">Select a round from a tendency's evidence.</div></div></div>
 <script>
-let T=[];
+let T=[]; let OV=null;
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function load(){
-  const ov=await (await fetch('/api/overview')).json();
+  OV=await (await fetch('/api/overview')).json();
+  let warn='';
+  if(OV.reconciliation){ for(const [side,r] of Object.entries(OV.reconciliation)){
+    if(!r.ok) warn+=` ⚠ ${esc(side)}: ${r.orphan_events} events fall outside the round manifest and are excluded from denominators.`; } }
   document.getElementById('overview').innerHTML =
-    `<span class="badge">${ov.label}</span> ${ov.events} events · ${ov.matches} matches · ${ov.rounds} rounds · Team: ${ov.team} · Map: ${ov.map} · denominators: ${ov.denominator}`;
-  document.getElementById('mapname').textContent=ov.map;
+    `<span class="badge">${esc(OV.label)}</span> ${OV.events} events · ${OV.matches} matches · ${OV.rounds} rounds · Team: ${esc(OV.team)} · Map: ${esc(OV.map)} · denominators: ${esc(OV.denominator)}${warn}`;
+  document.getElementById('mapname').textContent=OV.map;
   const both=[...(await (await fetch('/api/tendencies?side=defense')).json()),
               ...(await (await fetch('/api/tendencies?side=attack')).json())];
   const agents=[...new Set(both.map(t=>t.agent))].sort();
   document.getElementById('fagent').innerHTML='<option value="">all</option>'+
-    agents.map(a=>`<option value="${a}">${a}</option>`).join('');
+    agents.map(a=>`<option value="${esc(a)}">${esc(a)}</option>`).join('');
+  const players=[...new Set(both.flatMap(t=>t.players))].sort();
+  document.getElementById('fplayer').innerHTML='<option value="">all</option>'+
+    players.map(p=>`<option value="${esc(p)}">${esc(p)}</option>`).join('');
   await loadTendencies();
 }
 async function loadTendencies(){
   const side=document.getElementById('fside').value;
   const agent=document.getElementById('fagent').value;
+  const player=document.getElementById('fplayer').value;
   const mf=document.getElementById('fmf').value;
   let url='/api/tendencies?side='+side;
   if(agent) url+='&agent='+encodeURIComponent(agent);
+  if(player) url+='&player='+encodeURIComponent(player);
   if(mf) url+='&min_frequency='+mf;
   T=await (await fetch(url)).json();
   const el=document.getElementById('tendencies');
   if(!T.length){ el.innerHTML='<div class="card">No tendencies match these filters in this dataset.</div>'; return; }
-  el.innerHTML=T.map((t,i)=>`<div class="card"><h3>${t.agent} — ${t.ability||t.weapon} · ${t.zone}</h3>
+  el.innerHTML=T.map((t,i)=>`<div class="card"><h3>${esc(t.agent)} — ${esc(t.ability||t.weapon)} · ${esc(t.zone)}</h3>
     <div class="freq">${t.qualifying_rounds}/${t.total_rounds} rounds (${Math.round(t.frequency*100)}%)</div>
-    <div class="small">95% CI ${Math.round(t.ci_low*100)}–${Math.round(t.ci_high*100)}% · pattern in ${t.matches_with_pattern} of ${t.matches} matches · ${t.opponents} opponents · first ${t.t_max}s · ${t.side} · evidence: ${t.spatial_kinds.join(', ')}</div>
-    ${t.counter?`<div class="counter"><b>Anti-strat — ${t.counter.title}:</b> ${t.counter.recommendation}<div class="small">${t.counter.evidence}</div><div class="small">${t.counter.invalidation}</div></div>`:''}
+    <div class="small">95% CI ${Math.round(t.ci_low*100)}–${Math.round(t.ci_high*100)}% · pattern in ${t.matches_with_pattern} of ${t.matches} matches · ${t.opponents} opponents · first ${t.t_max}s · ${esc(t.side)} · evidence: ${t.spatial_kinds.map(esc).join(', ')}</div>
+    ${t.counter?`<div class="counter"><b>Anti-strat — ${esc(t.counter.title)}:</b> ${esc(t.counter.recommendation)}<div class="small">${esc(t.counter.evidence)}</div><div class="small">${esc(t.counter.invalidation)}</div></div>`:''}
     <p><button onclick="showBreakdown(${i})">Show the rounds behind this</button></p></div>`).join('');
   drawMap(0);
 }
-function drawMap(i){
-  const t=T[i]; if(!t) return;
+async function drawMap(i){
+  const t=T[i]; if(!t||!OV) return;
   const svg=document.getElementById('map');
-  fetch('/api/overview').then(r=>r.json()).then(ov=>{
-    let s='';
-    for(const [name,[x0,y0,x1,y1]] of Object.entries(ov.zones)){
-      const hot = name===t.zone;
-      s+=`<rect class="zone" x="${x0*100}" y="${(1-y1)*100}" width="${(x1-x0)*100}" height="${(y1-y0)*100}" style="${hot?'fill:#5a3a00':''}"/>`+
-         `<text class="zlabel" x="${x0*100+1}" y="${(1-y1)*100+9}">${name}</text>`+
-         (hot?`<text class="zcount" x="${x0*100+1}" y="${(1-y1)*100+22}">${t.qualifying_rounds}/${t.total_rounds}</text>`:'');
-    }
-    svg.innerHTML=s;
-  });
+  let s='';
+  for(const [name,[x0,y0,x1,y1]] of Object.entries(OV.zones)){
+    const hot = name===t.zone;
+    s+=`<rect class="zone" x="${x0*100}" y="${(1-y1)*100}" width="${(x1-x0)*100}" height="${(y1-y0)*100}" style="${hot?'fill:#5a3a00':''}"/>`+
+       `<text class="zlabel" x="${x0*100+1}" y="${(1-y1)*100+9}">${esc(name)}</text>`+
+       (hot?`<text class="zcount" x="${x0*100+1}" y="${(1-y1)*100+22}">${t.qualifying_rounds}/${t.total_rounds}</text>`:'');
+  }
+  const d=await (await fetch('/api/points?id='+encodeURIComponent(t.id))).json();
+  for(const p of (d.points||[])){
+    const cx=p.x*100, cy=(1-p.y)*100;
+    if(p.kind==='placement') s+=`<circle cx="${cx}" cy="${cy}" r="1.1" fill="#ffd58a"/>`;
+    else if(p.kind==='cast_origin') s+=`<rect x="${cx-1}" y="${cy-1}" width="2" height="2" fill="#8ab8ff"/>`;
+    else s+=`<circle cx="${cx}" cy="${cy}" r="1.1" fill="none" stroke="#e8eaf0" stroke-width="0.4"/>`;
+  }
+  svg.innerHTML=s;
 }
 async function showBreakdown(i){
   drawMap(i);
   const t=T[i];
   const b=await (await fetch('/api/breakdown?id='+encodeURIComponent(t.id))).json();
   document.getElementById('breakdown').innerHTML =
-    `<b>${t.agent} ${t.ability||t.weapon} — ${t.zone}</b>`+
-    (b.warning?`<p class="small">⚠ ${b.warning}</p>`:'')+
-    '<ul>'+b.rows.map(r=>`<li>${r.match_id}: ${r.qualifying}/${r.total} rounds</li>`).join('')+'</ul>'+
+    `<b>${esc(t.agent)} ${esc(t.ability||t.weapon)} — ${esc(t.zone)}</b>`+
+    (b.warning?`<p class="small">⚠ ${esc(b.warning)}</p>`:'')+
+    '<ul>'+b.rows.map(r=>`<li>${esc(r.match_id)}: ${r.qualifying}/${r.total} rounds</li>`).join('')+'</ul>'+
     '<p class="small">Qualifying rounds:</p><ul>'+
-    t.round_keys.map(([m,r])=>`<li><button onclick="showRound('${m}',${r})">${m} · round ${r}</button></li>`).join('')+'</ul>';
+    t.round_keys.map(([m,r])=>`<li><button data-m="${esc(m)}" data-r="${r}">${esc(m)} · round ${r}</button></li>`).join('')+'</ul>';
 }
+document.getElementById('breakdown').addEventListener('click',e=>{
+  const b=e.target.closest('button[data-m]'); if(!b) return;
+  showRound(b.dataset.m, Number(b.dataset.r));
+});
 async function showRound(m,r){
-  const res=await (await fetch(`/api/round?match=${m}&round=${r}`)).json();
+  const res=await (await fetch(`/api/round?match=${encodeURIComponent(m)}&round=${r}`)).json();
   const tl=res.events||[];
-  document.getElementById('round').innerHTML=`<b>${m} · round ${r}</b><ul>`+
-    tl.map(e=>`<li>${e.t.toFixed(0)}s — ${e.player} (${e.agent}) ${e.kind==='ability_cast'?'cast '+e.ability:'held '+(e.weapon||'')} · ${e.zone} · <span class="small">${e.spatial_kind}</span></li>`).join('')+'</ul>';
+  document.getElementById('round').innerHTML=`<b>${esc(m)} · round ${r}</b><ul>`+
+    tl.map(e=>`<li>${e.t.toFixed(0)}s — ${esc(e.player)} (${esc(e.agent)}) ${e.kind==='ability_cast'?'cast '+esc(e.ability):'held '+esc(e.weapon||'')} · ${esc(e.zone)} · <span class="small">${esc(e.spatial_kind)}</span></li>`).join('')+'</ul>';
 }
 load();
 </script></body></html>"""
+
+
+def load_events(path):
+    """Load canonical events; a bad record exits naming its index."""
+    with open(path) as f:
+        raw = json.load(f)
+    out = []
+    for i, r in enumerate(raw):
+        try:
+            out.append(Event(**r))
+        except Exception as e:
+            raise SystemExit(f"event #{i} invalid: {e}")
+    return out
+
+
+def load_manifest(path):
+    with open(path) as f:
+        raw = json.load(f)
+    out = []
+    for i, r in enumerate(raw):
+        try:
+            out.append(RoundRecord(**r))
+        except Exception as e:
+            raise SystemExit(f"round record #{i} invalid: {e}")
+    return out
 
 
 def main():
@@ -258,21 +326,25 @@ def main():
     ap.add_argument("--map", default="Ascent", help="map for the synthetic demo")
     args = ap.parse_args()
     if args.data:
-        raw = json.load(open(args.data))
-        STATE["events"] = [Event(**r) for r in raw]
+        STATE["events"] = load_events(args.data)
         STATE["label"] = "IMPORTED DATA"
         if STATE["events"]:
             STATE["map"] = STATE["events"][0].map_name
     else:
         STATE["map"] = args.map
-        STATE["events"] = generate(seed=7, matches=8, map_name=args.map)
-        STATE["manifest"] = synth_manifest(matches=8, map_name=args.map)
+        STATE["events"] = (generate(seed=7, matches=8, map_name=args.map)
+                           + generate_attack(seed=7, matches=8,
+                                             map_name=args.map))
+        STATE["manifest"] = (synth_manifest(matches=8, map_name=args.map)
+                             + synth_manifest(matches=8, map_name=args.map,
+                                              side="attack"))
         STATE["label"] = "DEMONSTRATION DATA — synthetic, seeded tendencies, not real match evidence"
     if args.manifest:
-        STATE["manifest"] = [RoundRecord(**r)
-                              for r in json.load(open(args.manifest))]
+        STATE["manifest"] = load_manifest(args.manifest)
     refresh()
-    HTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
+    server = HTTPServer(("127.0.0.1", args.port), Handler)
+    print(f"listening {server.server_address[1]}", flush=True)
+    server.serve_forever()
 
 
 if __name__ == "__main__":

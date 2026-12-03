@@ -47,6 +47,58 @@ def generate(seed: int = 7, matches: int = 8, map_name: str = "Ascent") -> list[
                 events += _bind_round(rng, match_id, r, patch, opponent)
             else:
                 events += _ascent_round(rng, match_id, r, patch, opponent)
+    if map_name == "Ascent":
+        events += _decoy()
+    return events
+
+
+def _decoy() -> list[Event]:
+    """A hot-match decoy: one match floods a cell the rest never touch.
+
+    In synth-03 only, violet also sets her alarmbot on A Site in all 12
+    rounds. The pooled cell reads 12/96 — far too weak for a card — and the
+    per-match breakdown shows every qualifying round in a single match, so
+    the concentration warning fires on a real card-adjacent cell instead of
+    only on noise. Drawn from its own stream so the seeded tendencies'
+    numbers never move.
+    """
+    rng = random.Random(4242)
+    match_id, opponent, patch = _match_plan(8, "Ascent")[2]
+    return [_ev(rng, match_id, r, patch, opponent, "violet", "Killjoy",
+                "defense", "ability_cast", "alarmbot", None,
+                "A Site", rng.uniform(4, 20), "placement")
+            for r in range(1, ROUNDS_PER_MATCH + 1)]
+
+
+def generate_attack(seed: int = 7, matches: int = 8,
+                    map_name: str = "Ascent") -> list[Event]:
+    """Attack-side laboratory: one seeded default, plus noise.
+
+    Faye's Sova opens most attack rounds with a recon bolt from the entry
+    zone (A Main on Ascent, A Lobby on Bind) — the pattern the R5 rule
+    answers. Its own random stream, offset from the defense seed, so the
+    two halves of the laboratory never interfere.
+    """
+    rng = random.Random(seed + 1000)
+    entry = "A Main" if map_name == "Ascent" else "A Lobby"
+    noise_zones = (["A Site", "B Site", "Mid", "A Main"] if map_name == "Ascent"
+                   else ["A Site", "B Site", "A Lobby", "B Long"])
+    events: list[Event] = []
+    for match_id, opponent, patch in _match_plan(matches, map_name):
+        for r in range(1, ROUNDS_PER_MATCH + 1):  # attack rounds
+            if rng.random() < 0.67:
+                events.append(_ev(rng, match_id, r, patch, opponent, "faye",
+                                  "Sova", "attack", "ability_cast", "recon_bolt",
+                                  None, entry, rng.uniform(3, 18),
+                                  "cast_origin", map_name))
+            for agent, ability in (("Omen", "dark_cover"),
+                                   ("Killjoy", "turret")):
+                if rng.random() < 0.20:
+                    zone = rng.choice(noise_zones)
+                    events.append(_ev(rng, match_id, r, patch, opponent, "noise",
+                                      agent, "attack", "ability_cast", ability,
+                                      None, zone, rng.uniform(0, 90),
+                                      "cast_origin", map_name))
     return events
 
 
@@ -106,13 +158,14 @@ def _bind_round(rng, match_id, r, patch, opponent) -> list[Event]:
     return out
 
 
-def manifest(matches: int = 8, map_name: str = "Ascent") -> list[RoundRecord]:
-    """The round manifest for the generated plan: 12 defense rounds a match."""
+def manifest(matches: int = 8, map_name: str = "Ascent",
+             side: str = "defense") -> list[RoundRecord]:
+    """The round manifest for the generated plan: 12 rounds a match."""
     out: list[RoundRecord] = []
     for match_id, opponent, _patch in _match_plan(matches, map_name):
         for r in range(1, ROUNDS_PER_MATCH + 1):
             out.append(RoundRecord(match_id=match_id, round_no=r, team=TEAM,
-                                   map_name=map_name, side="defense",
+                                   map_name=map_name, side=side,
                                    opponent=opponent))
     return out
 

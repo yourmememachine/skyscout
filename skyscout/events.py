@@ -66,6 +66,21 @@ def manifest_scope(manifest, *, team: str, map_name: str, side: str):
     return scope, opponents
 
 
+def reconcile(events, manifest, *, team: str, map_name: str, side: str) -> dict:
+    """Check events against the manifest instead of dropping mismatches.
+
+    Analysis scopes events to manifest rounds; an event recorded in a round
+    the manifest does not know would otherwise vanish without a trace. This
+    counts them, so a surface can show the discrepancy instead of hiding it.
+    """
+    scope, _ = manifest_scope(manifest, team=team, map_name=map_name, side=side)
+    keys = [(e.match_id, e.round_no) for e in events
+            if e.team == team and e.map_name == map_name and e.side == side]
+    orphan = sum(1 for k in keys if k not in scope)
+    return {"ok": orphan == 0, "events": len(keys), "orphan_events": orphan,
+            "scope_rounds": len(scope)}
+
+
 def wilson_interval(successes: int, total: int, z: float = 1.96) -> tuple[float, float]:
     """Wilson score interval for a binomial proportion."""
     if total == 0:
